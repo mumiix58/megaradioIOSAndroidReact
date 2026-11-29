@@ -1,3 +1,4 @@
+import { confirmSamsungGuestRadio, isSamsungCastReceiver, readSamsungGuestRadio, type GuestRadioRequest } from '@/services/samsungGuestCast';
 import { createContext, useContext, useState, useEffect, useRef, ReactNode } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useGlobalPlayer } from '@/contexts/GlobalPlayerContext';
@@ -11,11 +12,12 @@ interface CastContextType {
 var CastContext = createContext<CastContextType | undefined>(undefined);
 
 export function CastProvider({ children }: { children: ReactNode }) {
-  var { isAuthenticated, token } = useAuth();
-  var { playStation, pauseStation, resumeStation, stopStation, currentStation, isPlaying, nowPlayingMetadata } = useGlobalPlayer();
+  var { isAuthenticated, isLoading, token } = useAuth();
+  var { playStation, pauseStation, resumeStation, stopStation, currentStation, isPlaying, isBuffering, streamError, nowPlayingMetadata } = useGlobalPlayer();
 
   var [isConnected, setIsConnected] = useState(false);
 
+  const [guestReceipt, setGuestReceipt] = useState<GuestRadioRequest | null>(null);
   var playStationRef = useRef(playStation);
   var pauseStationRef = useRef(pauseStation);
   var resumeStationRef = useRef(resumeStation);
@@ -166,6 +168,82 @@ export function CastProvider({ children }: { children: ReactNode }) {
       castService.stopPolling();
     };
   }, [isAuthenticated, token]);
+
+ useEffect(() => {
+  if (isLoading || isAuthenticated || token || !isSamsungCastReceiver()) return;
+  let closed = false;
+  let checkTimer: ReturnType<typeof setTimeout> | undefined;
+  let attempt: AbortController | undefined;
+  let deadline = 0;
+  const seen = new Set<string>();
+  const stop = () => {
+   clearTimeout(checkTimer);
+   attempt?.abort();
+   attempt = undefined;
+   setGuestReceipt(null);
+  };
+  const poll = async () => {
+   if (closed || document.hidden || Date.now() >= deadline) return;
+   const request = new AbortController();
+   attempt = request;
+   const timeout = setTimeout(() => request.abort(), 3_500);
+   let handled = false;
+   try {
+    const offer = await readSamsungGuestRadio(request.signal, seen);
+    if (!offer || request.signal.aborted || closed || document.hidden) return;
+    seen.add(offer.id);
+    clearTimeout(timeout);
+    const { station } = await megaRadioApi.getStationById(offer.stationId);
+    if (closed || document.hidden || attempt !== request || station?._id !== offer.stationId ||
+        !/^https?:\/\//i.test(station.url_resolved || station.url || '')) return;
+    try { sessionStorage.setItem('hasAutoPlayed', 'true'); } catch {}
+    playStationRef.current(station);
+    navigateToRadioPlaying(station._id);
+    setGuestReceipt(offer);
+    handled = true;
+   } catch { /* A later poll can still find an in-range listener. */ }
+   finally {
+    clearTimeout(timeout);
+    if (attempt === request) {
+     attempt = undefined;
+     if (!handled && !closed && !document.hidden && Date.now() < deadline) checkTimer = setTimeout(poll, 1_500);
+    }
+   }
+  };
+  const visibility = () => {
+   stop();
+   if (document.hidden) return;
+   deadline = Date.now() + 45_000;
+   void poll();
+  };
+  visibility();
+  document.addEventListener('visibilitychange', visibility);
+  return () => {
+   closed = true;
+   stop();
+   document.removeEventListener('visibilitychange', visibility);
+  };
+ }, [isLoading,isAuthenticated,token]);
+
+ useEffect(() => {
+  const pending = guestReceipt;
+  if (token || document.hidden || !pending ||
+      currentStation?._id !== pending.stationId || !isPlaying || isBuffering || streamError) return;
+  const controller = new AbortController();
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  const timeout = setTimeout(() => controller.abort(), 5_000);
+  const acknowledge = async (attempt: number) => {
+   try {
+    if (await confirmSamsungGuestRadio(pending, controller.signal)) {
+     setGuestReceipt(current => current?.id === pending.id ? null : current);
+     return;
+    }
+   } catch { /* Retry the acknowledgement on a momentary LAN interruption. */ }
+   if (!controller.signal.aborted && attempt < 2) retry = setTimeout(() => void acknowledge(attempt + 1), 350);
+  };
+  void acknowledge(0);
+  return () => { clearTimeout(timeout); clearTimeout(retry); controller.abort(); };
+ }, [guestReceipt,token,currentStation?._id,isPlaying,isBuffering,streamError]);
 
   useEffect(function() {
     if (isConnected && currentStation) {
