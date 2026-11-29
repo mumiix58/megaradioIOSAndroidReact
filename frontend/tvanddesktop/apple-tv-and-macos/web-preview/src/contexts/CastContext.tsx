@@ -170,7 +170,7 @@ export function CastProvider({ children }: { children: ReactNode }) {
   }, [isAuthenticated, token]);
 
  useEffect(() => {
-  if (isLoading || isAuthenticated || token || !isSamsungCastReceiver()) return;
+  if (isLoading || !isSamsungCastReceiver()) return;
   let closed = false;
   let checkTimer: ReturnType<typeof setTimeout> | undefined;
   let attempt: AbortController | undefined;
@@ -227,11 +227,12 @@ export function CastProvider({ children }: { children: ReactNode }) {
 
  useEffect(() => {
   const pending = guestReceipt;
-  if (token || document.hidden || !pending ||
+  if (document.hidden || !pending ||
       currentStation?._id !== pending.stationId || !isPlaying || isBuffering || streamError) return;
   const controller = new AbortController();
   let retry: ReturnType<typeof setTimeout> | undefined;
-  const timeout = setTimeout(() => controller.abort(), 5_000);
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  let previousPosition: number | undefined;
   const acknowledge = async (attempt: number) => {
    try {
     if (await confirmSamsungGuestRadio(pending, controller.signal)) {
@@ -241,7 +242,19 @@ export function CastProvider({ children }: { children: ReactNode }) {
    } catch { /* Retry the acknowledgement on a momentary LAN interruption. */ }
    if (!controller.signal.aborted && attempt < 2) retry = setTimeout(() => void acknowledge(attempt + 1), 350);
   };
-  void acknowledge(0);
+  const waitForDecoder = () => {
+   if (controller.signal.aborted || document.hidden) return;
+   try {
+    const avplay = (window as any).webapis.avplay;
+    const position = avplay.getState() === 'PLAYING' ? avplay.getCurrentTime() : undefined;
+    if (typeof position === 'number' && Number.isFinite(position)) {
+     if (previousPosition !== undefined && position > previousPosition) { void acknowledge(0); return; }
+     previousPosition = position;
+    } else previousPosition = undefined;
+   } catch { previousPosition = undefined; }
+   retry = setTimeout(waitForDecoder, 250);
+  };
+  waitForDecoder();
   return () => { clearTimeout(timeout); clearTimeout(retry); controller.abort(); };
  }, [guestReceipt,token,currentStation?._id,isPlaying,isBuffering,streamError]);
 
